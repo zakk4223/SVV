@@ -68,6 +68,16 @@ localparam logic [11:0] LAST_GLOBAL = 12'hffc;
 localparam logic [16:0] LAST_LOCAL  = 17'h1fffc;
 wire [8:0] LAST_PIXEL = ssv_pkg::active_width_cfg(cfg) - 1'd1;
 wire [8:0] ACTIVE_HEIGHT = ssv_pkg::active_height_cfg(cfg);
+
+// Screen flip, from the video register at 0x1c0074 that the games write from
+// their Flip Screen DIP. Bit 12 turns the whole picture over left to right and
+// bit 14 top to bottom, with bit 13 inverting the sense of bit 14 (Vasara,
+// Ultra X Weapons and Twin Eagle II keep bits 13 and 14 set when upright). A
+// flipped picture is the upright one turned 180 degrees: sprites and tilemaps
+// keep their alignment with each other, and every game's upright picture is
+// unchanged.
+wire screen_flip_x = flip_control[12];
+wire screen_flip_y = flip_control[14] ^ flip_control[13];
 localparam integer CACHE_ADDR_WIDTH = $clog2(CACHE_ENTRIES);
 // Vblank resolves all CPU-writable coordinate/flip/scroll controls into a
 // compact visual descriptor.  Both union arms are exactly 88 bits:
@@ -618,11 +628,9 @@ always_comb begin
     build_sy_work_capture = signed10({6'd0, build_sy_capture_sum_low});
     if (flip_control[14]) begin
         build_sy_work_capture = -build_sy_work_capture;
-        if (!flip_control[15])
+        if (!flip_control[15] && flip_control[13])
             build_sy_work_capture = build_sy_work_capture - 17'sd16;
     end
-    if (flip_control[12])
-        build_sx_work_capture = -build_sx_work_capture + 17'sd256;
 end
 
 always_comb begin
@@ -637,7 +645,9 @@ always_comb begin
     calc_tilemap_sy = compact_tilemap_sy;
     calc_tilemap_bottom = calc_tilemap_sy + 18'sd65;
     calc_tile_scroll_x_work = compact_tile_scroll_x;
-    calc_tile_map_y = compact_tile_map_y_bias + {8'd0, target_y_latched};
+    calc_tile_map_y = screen_flip_y
+                    ? compact_tile_map_y_bias - {8'd0, target_y_latched}
+                    : compact_tile_map_y_bias + {8'd0, target_y_latched};
     calc_code = compact_code;
     calc_flip_x = compact_flip_x;
     calc_flip_y = compact_flip_y;
@@ -671,6 +681,9 @@ always_comb begin
                                     signed10(tilemaps_offsy);
     end
     build_tilemap_sy = signed10(build_tilemap_sy_work[15:0]);
+    if (screen_flip_y)
+        build_tilemap_sy = $signed({8'd0, ACTIVE_HEIGHT}) - 17'sd65 -
+                           build_tilemap_sy;
     build_tilemap_bottom = build_tilemap_sy + 18'sd65;
     build_tile_scroll_x_work = $signed({2'b00, build_tile_scroll_x});
     if ((build_tile_unknown & 16'h05ff) == 16'h0440)
@@ -680,14 +693,19 @@ always_comb begin
     build_tile_map_y_bias = {1'b0, build_tile_scroll_y} +
                             {{6{global_y_base_s[10]}}, global_y_base_s} +
                             {1'b0, global_y_adjust} + 17'd2;
+    // Flipped top to bottom the map row is the scroll value plus the
+    // one's complement of the line counter (line + offsets): the map is read
+    // bottom-up, and BUILD_TILE_MAP_Y subtracts the line.
+    if (screen_flip_y)
+        build_tile_map_y_bias = {1'b0, build_tile_scroll_y} -
+                                ({{6{global_y_base_s[10]}}, global_y_base_s} +
+                                 {1'b0, global_y_adjust} + 17'd2) - 17'd1;
 
     build_code = expand_code(cfg, local_w0, local_w1);
     if ((build_xnum == 4'd2) && (build_ynum == 4'd4))
         build_code = build_code & 20'hffff8;
-    build_flip_x = local_w1[15] ^
-                   (flip_control[12] && !flip_control[13]);
-    build_flip_y = local_w1[14] ^
-                   (flip_control[14] && !flip_control[13]);
+    build_flip_x = local_w1[15] ^ screen_flip_x;
+    build_flip_y = local_w1[14] ^ screen_flip_y;
     build_offsx = signed8(flip_control);
     build_offsy = -(signed10(global_y_base) +
                     $signed({1'b0, global_y_adjust}) + 17'sd1);
@@ -706,6 +724,19 @@ always_comb begin
         build_sy = build_offsy - build_sy_work -
                    $signed({9'd0, build_ynum, 3'd0});
     end
+    // Flipped top to bottom without bit 13, a sprite anchored at its bottom
+    // edge (coordinate mode 0) is mirrored about that edge, so it moves down
+    // by its own height.
+    if (flip_control[14] && !flip_control[15] && !flip_control[13] &&
+        (coordinate_control != 16'h7140) && !coordinate_control[11])
+        build_sy = build_sy + $signed({9'd0, build_ynum, 3'd0});
+    // Flipped left to right, the sprite box is mirrored across the visible
+    // width; the horizontal sprite offset is not applied.
+    if (screen_flip_x)
+        build_sx = $signed({8'd0, LAST_PIXEL}) + 17'sd1 -
+                   $signed({9'd0, build_xnum, 4'd0}) - build_sx_work +
+                   (((coordinate_control != 16'h7140) && coordinate_control[11])
+                    ? $signed({9'd0, build_xnum, 3'd0}) : 17'sd0);
 
     build_right = build_sx + $signed({1'b0, build_xnum, 4'd0});
     build_bottom = build_sy + $signed({1'b0, build_height});
@@ -951,10 +982,10 @@ ssv_gfx_row_decode decode (
 logic [7:0] batch_pen [0:3];
 logic signed [17:0] batch_x [0:3];
 integer plot_lane;
-wire tile_flip_x = tile_attr[15] ^
-                   (flip_control[12] && !flip_control[13]);
-wire tile_flip_y = tile_attr[14] ^
-                   (flip_control[14] && !flip_control[13]);
+// Tilemaps are mirrored as a whole (plot address and map row direction), which
+// turns each tile over too, so a tile keeps only its own flip bits.
+wire tile_flip_x = tile_attr[15];
+wire tile_flip_y = tile_attr[14];
 
 // Sprite-RAM address of the next tilemap tile along this scanline. tile_map_x,
 // tile_map_x0, tile_map_y and tile_mode are all fixed for the whole of the
@@ -970,10 +1001,8 @@ wire [16:0] tile_next_word_addr =
 wire tile_next_in_range =
     !((tile_screen_x + 11'sd16) > $signed({2'd0, LAST_PIXEL}));
 // tile_flip_x/y above, but for the prefetched attribute.
-wire tile_pf_flip_x_next = tile_pf_attr[15] ^
-                           (flip_control[12] && !flip_control[13]);
-wire tile_pf_flip_y_next = tile_pf_attr[14] ^
-                           (flip_control[14] && !flip_control[13]);
+wire tile_pf_flip_x_next = tile_pf_attr[15];
+wire tile_pf_flip_y_next = tile_pf_attr[14];
 
 always_comb begin
     spr_addr = {5'd0, global_base};
@@ -1047,7 +1076,9 @@ always_comb begin
             (batch_x[plot_lane] >= 0) &&
             (batch_x[plot_lane] <= $signed({9'd0, LAST_PIXEL})) &&
             (batch_pen[plot_lane] != 0);
-        plot_x[plot_lane * 9 +: 9] = batch_x[plot_lane][8:0];
+        plot_x[plot_lane * 9 +: 9] = (render_tilemap && screen_flip_x)
+            ? LAST_PIXEL - batch_x[plot_lane][8:0]
+            : batch_x[plot_lane][8:0];
         plot_pen[plot_lane * 8 +: 8] = batch_pen[plot_lane];
         plot_color[plot_lane * 15 +: 15] =
             ({color, 6'd0} + batch_pen[plot_lane]) & 15'h7fff;

@@ -42,6 +42,12 @@ module ssv_bg_renderer (
 
 wire [8:0] LAST_PIXEL = ssv_pkg::active_width_cfg(cfg) - 1'd1;
 
+// Screen flip from 0x1c0074 (see ssv_cached_sprite_renderer.sv): the layer is
+// mirrored as a whole, left to right by plot address and top to bottom by
+// reading the map with the one's complement of the line counter.
+wire screen_flip_x = flip_control[12];
+wire screen_flip_y = flip_control[14] ^ flip_control[13];
+
 typedef enum logic [4:0] {
     IDLE, WAIT_CLEAR, ROW_DECIDE,
     ROW_ADDR, ROW_WAIT,
@@ -145,10 +151,8 @@ ssv_gfx_row_decode decode (
 logic [7:0] batch_pen;
 logic signed [11:0] batch_x;
 integer plot_lane;
-wire tile_flip_x = tile_attr[15] ^
-                   (flip_control[12] && !flip_control[13]);
-wire tile_flip_y = tile_attr[14] ^
-                   (flip_control[14] && !flip_control[13]);
+wire tile_flip_x = tile_attr[15];
+wire tile_flip_y = tile_attr[14];
 
 always_comb begin
     spr_addr = tile_word_addr;
@@ -168,7 +172,8 @@ always_comb begin
         plot_we[plot_lane] = (state == PLOT) && (batch_x >= 0) &&
                              (batch_x <= $signed({3'd0, LAST_PIXEL})) &&
                              (batch_pen != 0);
-        plot_x[plot_lane * 9 +: 9] = batch_x[8:0];
+        plot_x[plot_lane * 9 +: 9] = screen_flip_x ? LAST_PIXEL - batch_x[8:0]
+                                                   : batch_x[8:0];
         plot_pen[plot_lane * 8 +: 8] = batch_pen;
         plot_color[plot_lane * 15 +: 15] =
             ({color, 6'd0} + {7'd0, batch_pen}) & 15'h7fff;
@@ -212,11 +217,18 @@ always_ff @(posedge clk) begin
 
             WAIT_CLEAR: begin
                 if (clear_done) begin
-                    map_y <= {8'd0, target_y_latched} +
-                             {1'b0, scroll_y} +
-                             {{6{global_y_base_s[10]}},
-                              global_y_base_s} +
-                             {1'b0, global_y_adjust} + 17'd2;
+                    if (screen_flip_y)
+                        map_y <= {1'b0, scroll_y} +
+                                 ~({8'd0, target_y_latched} +
+                                   {{6{global_y_base_s[10]}},
+                                    global_y_base_s} +
+                                   {1'b0, global_y_adjust} + 17'd2);
+                    else
+                        map_y <= {8'd0, target_y_latched} +
+                                 {1'b0, scroll_y} +
+                                 {{6{global_y_base_s[10]}},
+                                  global_y_base_s} +
+                                 {1'b0, global_y_adjust} + 17'd2;
                     screen_x <= -$signed({7'd0, scroll_x[3:0]});
                     state <= ROW_DECIDE;
                 end
